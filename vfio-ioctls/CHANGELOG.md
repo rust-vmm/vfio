@@ -6,6 +6,11 @@
 
 ## Fixed
 
+- `VfioDevice` takes a region's flags, size and offset from the full
+  `VFIO_DEVICE_GET_REGION_INFO` reply that carries its capability chain,
+  rather than from the first, short reply. NVIDIA's vGPU driver sets
+  `VFIO_REGION_INFO_FLAG_MMAP` on a sparse BAR only in the full reply.
+
 # [v0.10.1]
 
 ## Changed

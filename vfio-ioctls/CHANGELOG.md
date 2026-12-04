@@ -6,6 +6,17 @@
 
 ## Fixed
 
+# [v0.11.0]
+
+## Changed
+
+- Require `iommufd-ioctls` v0.5.0, whose `IommufdHwInfoData` gained a
+  `Tegra241Cmdqv` variant
+
+## Added
+
+## Fixed
+
 # [v0.10.1]
 
 ## Changed

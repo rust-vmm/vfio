@@ -12,10 +12,10 @@ use std::io::{Read, Write};
 use std::mem::{self, ManuallyDrop};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::prelude::FileExt;
-use std::path::{Path, PathBuf};
-#[cfg(feature = "vfio_cdev")]
-use std::sync::OnceLock;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "vfio_cdev")]
+use std::{path::PathBuf, sync::OnceLock};
 
 use byteorder::{ByteOrder, NativeEndian};
 #[cfg(feature = "vfio_cdev")]
@@ -428,18 +428,12 @@ impl VfioContainer {
         // Safe because there's no legal way to break the lock.
         let mut hash = self.groups.lock().unwrap();
 
-        // Clean up the group when the last user releases reference to the group, three reference
-        // count for:
-        // - one reference cloned in VfioDevice.drop() and passed into here
-        // - one reference held by the groups hashmap
+        // Detach when only the map and this caller still hold a reference.
         if Arc::strong_count(&group) == 2 {
             #[cfg(any(feature = "kvm", feature = "mshv"))]
-            match self.device_del_group(&group) {
-                Ok(_) => {}
-                Err(e) => {
-                    error!("Could not delete VFIO group: {e:?}");
-                    return;
-                }
+            if let Err(e) = self.device_del_group(&group) {
+                error!("Could not delete VFIO group: {e:?}");
+                return;
             }
             if vfio_syscall::unset_group_container(&group, self).is_err() {
                 error!("Could not unbind VFIO group: {:?}", group.id());
@@ -447,6 +441,9 @@ impl VfioContainer {
             }
             hash.remove(&group.id());
         }
+        // Release before unlocking: the next drop must see the new count, and
+        // the next open must see the exclusive group FD already closed.
+        drop(group);
     }
 
     /// Map a region of user space memory (e.g. guest memory) into an IO
@@ -715,10 +712,7 @@ impl VfioOps for VfioContainer {
 
 /// A safe wrapper over a VFIO group object.
 ///
-/// The Linux VFIO frameworks supports multiple devices per group, and multiple groups per
-/// container. But current implementation assumes there's only one device per group to simplify
-/// implementation. With such an assumption, the `VfioGroup` becomes an internal implementation
-/// details.
+/// Devices in the same IOMMU group share its open file and container registration.
 pub struct VfioGroup {
     pub(crate) id: u32,
     pub(crate) group: File,
@@ -1312,7 +1306,8 @@ pub struct VfioDevice {
     pub(crate) flags: u32,
     pub(crate) regions: Vec<VfioRegion>,
     pub(crate) irqs: HashMap<u32, VfioIrq>,
-    pub(crate) sysfspath: Option<PathBuf>,
+    // Each open legacy device owns one reference to its IOMMU group.
+    group: Option<Arc<VfioGroup>>,
     pub(crate) vfio_ops: Arc<dyn VfioOps>,
     pub(crate) migration_data_fd: Mutex<Option<File>>,
     pub(crate) dma_logging_started: Mutex<bool>,
@@ -1352,7 +1347,7 @@ pub struct DmaLoggingRange {
 impl VfioDevice {
     #[cfg(not(test))]
     fn get_group_id_from_path(sysfspath: &Path) -> Result<u32> {
-        let uuid_path: PathBuf = [sysfspath, Path::new("iommu_group")].iter().collect();
+        let uuid_path = sysfspath.join("iommu_group");
         let group_path = uuid_path.read_link().map_err(|_| VfioError::InvalidPath)?;
         let group_osstr = group_path.file_name().ok_or(VfioError::InvalidPath)?;
         let group_str = group_osstr.to_str().ok_or(VfioError::InvalidPath)?;
@@ -1419,17 +1414,23 @@ impl VfioDevice {
         Ok(())
     }
 
+    /// Create a new vfio device, then guest read/write on this device could be transferred into kernel vfio.
+    ///
+    /// # Parameters
+    /// * `sysfspath`: specify the vfio device path in sys file system.
+    /// * `vfio_ops`: the vfio device wrapper object that the new VFIO device object will bind to.
+    /// * `attach_ioas`: whether to attach the device to iommufd's IOAS
     #[cfg_attr(not(feature = "vfio_cdev"), allow(unused_variables))]
-    fn get_device_info(
-        sysfspath: &Path,
-        vfio_ops: Arc<dyn VfioOps>,
-        attach_ioas: bool,
-    ) -> Result<(VfioDeviceInfo, Option<u32>)> {
-        if let Some(vfio_container) = vfio_ops.as_any().downcast_ref::<VfioContainer>() {
-            let group_id = Self::get_group_id_from_path(sysfspath)?;
-            let group = vfio_container.get_group(group_id)?;
-
-            return Ok((group.get_device(sysfspath)?, None));
+    pub fn new(sysfspath: &Path, vfio_ops: Arc<dyn VfioOps>, attach_ioas: bool) -> Result<Self> {
+        if let Some(container) = vfio_ops.as_any().downcast_ref::<VfioContainer>() {
+            let group = container.get_group(Self::get_group_id_from_path(sysfspath)?)?;
+            let result = group.get_device(sysfspath).and_then(|info| {
+                Self::from_device_info(info, vfio_ops.clone(), None, Some(group.clone()))
+            });
+            if result.is_err() {
+                container.put_group(group);
+            }
+            return result;
         }
 
         #[cfg(feature = "vfio_cdev")]
@@ -1452,21 +1453,18 @@ impl VfioDevice {
             let dev_info = VfioDeviceInfo::get_device_info(&device)?;
             let dev_info = VfioDeviceInfo::new(device, &dev_info);
 
-            return Ok((dev_info, Some(iommufd_dev_id)));
+            return Self::from_device_info(dev_info, vfio_ops, Some(iommufd_dev_id), None);
         }
 
         Err(VfioError::DowncastVfioOps)
     }
 
-    /// Create a new vfio device, then guest read/write on this device could be transferred into kernel vfio.
-    ///
-    /// # Parameters
-    /// * `sysfspath`: specify the vfio device path in sys file system.
-    /// * `vfio_ops`: the vfio device wrapper object that the new VFIO device object will bind to.
-    /// * `attach_ioas`: whether to attach the device to iommufd's IOAS
-    pub fn new(sysfspath: &Path, vfio_ops: Arc<dyn VfioOps>, attach_ioas: bool) -> Result<Self> {
-        let (device_info, iommufd_dev_id) =
-            Self::get_device_info(sysfspath, vfio_ops.clone(), attach_ioas)?;
+    fn from_device_info(
+        device_info: VfioDeviceInfo,
+        vfio_ops: Arc<dyn VfioOps>,
+        iommufd_dev_id: Option<u32>,
+        group: Option<Arc<VfioGroup>>,
+    ) -> Result<Self> {
         let regions = device_info.get_regions()?;
         let irqs = device_info.get_irqs()?;
 
@@ -1475,7 +1473,7 @@ impl VfioDevice {
             flags: device_info.flags,
             regions,
             irqs,
-            sysfspath: Some(sysfspath.to_path_buf()),
+            group,
             vfio_ops,
             migration_data_fd: Mutex::new(None),
             dma_logging_started: Mutex::new(false),
@@ -1519,7 +1517,7 @@ impl VfioDevice {
             flags: device_info.flags,
             regions,
             irqs,
-            sysfspath: None,
+            group: None,
             vfio_ops: vfio_iommufd,
             migration_data_fd: Mutex::new(None),
             dma_logging_started: Mutex::new(false),
@@ -2393,15 +2391,7 @@ impl Drop for VfioDevice {
                 ManuallyDrop::drop(&mut self.device);
             }
 
-            // VfioContainer always sets sysfspath, as it requires a sysfs path to get
-            // the group id and open the group file, so it is safe to unwrap here.
-            let sysfspath = self
-                .sysfspath
-                .as_deref()
-                .expect("VfioContainer requires a sysfs path");
-            let group_id = Self::get_group_id_from_path(sysfspath).unwrap();
-            let group = container.get_group(group_id).unwrap();
-            container.put_group(group);
+            container.put_group(self.group.take().expect("legacy device owns a group"));
         }
 
         #[cfg(feature = "vfio_cdev")]
@@ -2431,9 +2421,28 @@ impl Drop for VfioDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::mem::size_of;
+    use std::sync::TryLockError;
     use vm_memory::{GuestAddress, GuestMemoryMmap};
     use vmm_sys_util::tempfile::TempFile;
+
+    thread_local! {
+        static CHECK_REOPEN: Cell<Option<Arc<VfioContainer>>> = const { Cell::new(None) };
+    }
+
+    impl Drop for VfioGroup {
+        fn drop(&mut self) {
+            if let Some(container) = CHECK_REOPEN.take() {
+                // The File field is still open here. A concurrent get_group
+                // must be unable to enter the map until that field drops.
+                assert!(
+                    matches!(container.groups.try_lock(), Err(TryLockError::WouldBlock)),
+                    "group map unlocked before the exclusive FD closed"
+                );
+            }
+        }
+    }
 
     impl VfioGroup {
         pub(crate) fn open_group_file(id: u32) -> Result<File> {
@@ -2544,23 +2553,12 @@ mod tests {
 
     fn create_vfio_device() -> VfioDevice {
         let tmp_file = TempFile::new().unwrap();
-        let path = tmp_file.as_path();
-        let device = File::open(path).unwrap();
+        let device = File::open(tmp_file.as_path()).unwrap();
         let dev_info = vfio_syscall::create_dev_info_for_test();
         let device_info = VfioDeviceInfo::new(device, &dev_info);
-        VfioDevice {
-            device: ManuallyDrop::new(File::open(path).unwrap()),
-            flags: 0,
-            regions: device_info.get_regions().unwrap(),
-            irqs: device_info.get_irqs().unwrap(),
-            sysfspath: Some(path.to_path_buf()),
-            vfio_ops: Arc::new(create_vfio_container()),
-            migration_data_fd: Mutex::new(None),
-            dma_logging_started: Mutex::new(false),
-            iommufd_dev_id: None,
-            #[cfg(feature = "vfio_cdev")]
-            dma_buf: OnceLock::new(),
-        }
+        let container = Arc::new(create_vfio_container());
+        let group = container.get_group(3).unwrap();
+        VfioDevice::from_device_info(device_info, container, None, Some(group)).unwrap()
     }
 
     #[test]
@@ -3011,6 +3009,40 @@ mod tests {
         device.set_irq_eventfds(2, u32::MAX, &[None]).unwrap_err();
 
         device.enable_irq(2, vec![&first, &last]).unwrap();
+    }
+
+    #[test]
+    fn last_group_close_precedes_reopen() {
+        let container = Arc::new(create_vfio_container());
+        let group = container.get_group(3).unwrap();
+        CHECK_REOPEN.set(Some(container.clone()));
+        container.put_group(group);
+        assert!(CHECK_REOPEN.take().is_none(), "group was never dropped");
+        let reopened = container.get_group(3).unwrap();
+        container.put_group(reopened);
+    }
+
+    #[test]
+    fn failed_device_open_releases_group() {
+        let container = Arc::new(create_vfio_container());
+        // The mock resolves group 3, but the path has no device name.
+        let result = VfioDevice::new(Path::new("/"), container.clone(), false);
+        assert!(matches!(result, Err(VfioError::InvalidPath)));
+        assert!(container.groups.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn shared_group_survives_first_device_close() {
+        let container = Arc::new(create_vfio_container());
+        let gpu_path = TempFile::new().unwrap();
+        let audio_path = TempFile::new().unwrap();
+        // The mock resolves both paths to group 3.
+        let gpu = VfioDevice::new(gpu_path.as_path(), container.clone(), false).unwrap();
+        let audio = VfioDevice::new(audio_path.as_path(), container.clone(), false).unwrap();
+        drop(gpu);
+        assert!(container.groups.lock().unwrap().contains_key(&3));
+        drop(audio);
+        assert!(container.groups.lock().unwrap().is_empty());
     }
 
     #[test]
